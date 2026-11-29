@@ -6,6 +6,7 @@
 
 - **`iKanban.html`** — 実用版。日常的に使うのはこちらです。
 - **`iKanbanPilot.html`** — UI検証用のPilot版。Kanbanの操作感とテーマ切替の見え方を確認するための版で、`iKanban.html` の土台になっています。テーマ設定のみ保存され、カードの内容や配置は保存されません。
+- **[`CHANGELOG.md`](CHANGELOG.md)** — 主要な変更履歴です。
 
 ## 起動方法
 
