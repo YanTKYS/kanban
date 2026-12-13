@@ -68,6 +68,15 @@ SOFTWARE.
     --dropzone-bg: #d0e2ff;
     --dragging-opacity: 0.5;
 
+    /* 進捗表示（.progress）だけで使う配色。「琉球ガラスの器」の基準色
+       （主色 #006379 / 本文 #103848 / 地色 #eefaf9 / 補助色 #f3be47）を既定とする */
+    --prog-surface: #eefaf9;   /* 帯の面（明るい面） */
+    --prog-text: #103848;      /* 結果の文字（面に対して濃い） */
+    --prog-main: #006379;      /* 輪の進んだ部分・濃い縁 */
+    --prog-track: #9fc4c7;     /* 輪の未到達部分 */
+    --prog-bubble: #ffffff;    /* 輪の中の気泡 */
+    --prog-glint: #f3be47;     /* 補助色。飾りだけに使い、状態は伝えない */
+
     --sp-1: 4px;
     --sp-2: 8px;
     --sp-3: 12px;
@@ -101,6 +110,13 @@ SOFTWARE.
     --danger-solid: #da1e28;
     --on-danger: #ffffff;
     --dropzone-bg: #1d2f55;
+
+    --prog-surface: #0f2f38;
+    --prog-text: #e3f6f5;
+    --prog-main: #55c3d6;
+    --prog-track: #34616c;
+    --prog-bubble: #0f2f38;
+    --prog-glint: #f3be47;
   }
 
   html[data-theme="blue"] {
@@ -128,6 +144,13 @@ SOFTWARE.
     --danger-solid: #a2191f;
     --on-danger: #ffffff;
     --dropzone-bg: #bfd7fb;
+
+    --prog-surface: #eefaf9;
+    --prog-text: #103848;
+    --prog-main: #006379;
+    --prog-track: #9fc4c7;
+    --prog-bubble: #ffffff;
+    --prog-glint: #f3be47;
   }
 
   * {
@@ -393,6 +416,116 @@ SOFTWARE.
     width: 16px;
     height: 16px;
     pointer-events: none;
+  }
+
+  /* ---------- 進捗表示 ----------
+     全カードに対する「完了」列（内部区分 done）のカード枚数を、輪と分数で示す細い帯。
+     数えているのは枚数だけで、作業量・品質・期限の達成度や保存の成否は表さない。
+     帯の中だけ「琉球ガラスの器」の配色を使い、列・カードなど他の部分は既存のテーマのまま。
+     角丸と影は付けない（既存の規則どおり）。輪は円であること自体が形になる */
+  .progress {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    padding: var(--sp-2) var(--sp-4);
+    background: var(--prog-surface);
+    color: var(--prog-text);
+    border-bottom: 1px solid var(--prog-main);
+    flex-shrink: 0;
+  }
+
+  .progress-ring {
+    flex-shrink: 0;
+    width: 32px;
+    height: 32px;
+  }
+
+  .progress-ring .ring-track {
+    stroke: var(--prog-track);
+  }
+
+  .progress-ring .ring-fill {
+    stroke: var(--prog-main);
+  }
+
+  .progress-ring .ring-bubble {
+    fill: var(--prog-bubble);
+  }
+
+  .progress-ring .ring-glint {
+    fill: var(--prog-glint);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .progress-ring .ring-fill {
+      transition: stroke-dasharray 0.25s ease;
+    }
+  }
+
+  .progress-body {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0 var(--sp-5);
+    min-width: 0;
+  }
+
+  .progress-figures {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0 var(--sp-4);
+    margin: 0;
+    font-size: 14px;
+    line-height: 20px;
+  }
+
+  .progress-item {
+    display: inline-flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 0 var(--sp-2);
+  }
+
+  .progress-item[hidden] {
+    display: none;
+  }
+
+  /* 列名は利用者が変更できるため、長くても帯からはみ出さないよう折り返す */
+  .progress-term {
+    overflow-wrap: anywhere;
+  }
+
+  .progress-value {
+    font-size: 16px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .progress-note {
+    margin: 0;
+    font-size: 12px;
+    line-height: 16px;
+    color: var(--prog-text);
+    opacity: 0.85;
+  }
+
+  /* 幅が狭いときは補足を画面上から外し、読み上げにだけ残す。輪と数字を先頭に保つ */
+  @media (max-width: 720px) {
+    .progress {
+      padding: var(--sp-2) var(--sp-3);
+      gap: var(--sp-2);
+    }
+
+    .progress-note {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip: rect(0 0 0 0);
+      white-space: nowrap;
+    }
   }
 
   /* ---------- ボード・列 ----------
@@ -710,6 +843,29 @@ SOFTWARE.
     <button type="button" class="btn btn-danger" id="reset-button">初期状態にリセット</button>
   </div>
 </header>
+
+<section class="progress" id="progress" aria-label="カード枚数の進み具合">
+  <svg class="progress-ring" viewBox="0 0 36 36" aria-hidden="true" focusable="false">
+    <circle class="ring-bubble" cx="18" cy="18" r="12"></circle>
+    <circle class="ring-track" cx="18" cy="18" r="14" fill="none" stroke-width="4"></circle>
+    <circle class="ring-fill" id="progress-ring-fill" cx="18" cy="18" r="14" fill="none" stroke-width="4" stroke-dasharray="0 87.96" transform="rotate(-90 18 18)"></circle>
+    <circle class="ring-glint" cx="13" cy="13" r="1.6"></circle>
+  </svg>
+  <div class="progress-body">
+    <p class="progress-figures" id="progress-figures" role="status">
+      <span class="progress-item" id="progress-done-item" hidden>
+        <span class="progress-term" id="progress-done-term"></span>
+        <span class="progress-value" id="progress-done-value"></span>
+      </span>
+      <span class="progress-item" id="progress-rest-item" hidden>
+        <span class="progress-term">残り</span>
+        <span class="progress-value" id="progress-rest-value"></span>
+      </span>
+      <span class="progress-item" id="progress-empty-item" hidden>カードがありません（割合は表示しません）</span>
+    </p>
+    <p class="progress-note">カードの枚数だけを数えています。作業量・品質・期限の達成度や保存の成否は表しません。</p>
+  </div>
+</section>
 
 <main>
   <div class="board" id="board">
@@ -1162,6 +1318,8 @@ SOFTWARE.
     function updateCount(status) {
       document.querySelector('[data-count-for="' + status + '"]').textContent =
         String(state.columns[status].length);
+      // 進捗表示は列の件数から導くため、件数を更新するたびに合わせる
+      Progress.update();
     }
 
     function renderAll() {
@@ -1509,6 +1667,7 @@ SOFTWARE.
           notifySaveFailure();
         }
         showDisplay(status, true);
+        Progress.update(); // 進捗表示は「完了」列の表示名を使う
       });
 
       actions.appendChild(cancelBtn);
@@ -1528,6 +1687,58 @@ SOFTWARE.
     }
 
     return { renderAll: renderAll };
+  })();
+
+  /* ============================================================
+     進捗表示（全カードに対する「完了」列のカード枚数）
+
+     - 「完了」は内部区分 done の列だけを指す。表示名を変えても区分は変わらないので、
+       数える列は固定のまま、見出しの列名だけ利用者が付けた表示名にする。
+     - 枚数は保存対象の state から数える（DOMからは数えない）。
+     - 全カードが0枚のときは割合を出さない（0÷0を作らない）。
+     - 枚数の比率であり、作業量・品質・期限の達成度や保存の成否ではない。
+       この表示は state を読むだけで、保存や検証の処理には関わらない。
+     ============================================================ */
+  var Progress = (function () {
+    var RING_LENGTH = 2 * Math.PI * 14; // 輪の円周（r=14）。HTML の stroke-dasharray 初期値と合わせる
+
+    function setText(id, text) {
+      var el = document.getElementById(id);
+      // 同じ内容のときは書き換えない（読み上げが無駄に繰り返されないようにする）
+      if (el.textContent !== text) {
+        el.textContent = text;
+      }
+    }
+
+    function show(id, visible) {
+      document.getElementById(id).hidden = !visible;
+    }
+
+    function update() {
+      if (!state || !columnLabels) return;
+
+      var total = 0;
+      STATUSES.forEach(function (status) {
+        total += state.columns[status].length;
+      });
+      var done = state.columns.done.length;
+
+      var fill = total === 0 ? 0 : RING_LENGTH * done / total;
+      document.getElementById("progress-ring-fill").setAttribute(
+        "stroke-dasharray", fill.toFixed(2) + " " + (RING_LENGTH - fill).toFixed(2)
+      );
+
+      show("progress-empty-item", total === 0);
+      show("progress-done-item", total !== 0);
+      show("progress-rest-item", total !== 0);
+      if (total === 0) return;
+
+      setText("progress-done-term", "全カードのうち「" + columnLabels.done + "」列");
+      setText("progress-done-value", done + " / " + total + " 枚");
+      setText("progress-rest-value", (total - done) + " 枚");
+    }
+
+    return { update: update };
   })();
 
   /* ============================================================
@@ -1825,6 +2036,7 @@ SOFTWARE.
       Renderer.renderAll();
       STATUSES.forEach(Renderer.renderAddCardArea);
       ColumnLabelEditor.renderAll();
+      Progress.update(); // 列の表示名も入れ替わるため、描画後にもう一度合わせる
 
       return true;
     }
