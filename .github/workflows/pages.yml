@@ -27,7 +27,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Enable Pages with PAT
         if: ${{ env.PAGES_ENABLEMENT_TOKEN != '' }}
@@ -45,7 +45,7 @@ jobs:
           cp LICENSE _site/LICENSE
 
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v4
+        uses: actions/upload-pages-artifact@v5
         with:
           path: _site
 

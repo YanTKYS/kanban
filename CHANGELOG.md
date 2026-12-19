@@ -94,6 +94,7 @@ iKanban（実用版 `iKanban.html`）とiKanbanPilot（UI検証用 `iKanbanPilot
 ## 配布
 
 - 2026-08-10 (#2): `iKanban.html` をGitHub Pagesへ自動デプロイするワークフロー（`.github/workflows/pages.yml`）を追加しました。
+- 2026-12-19 (課題 #27): `pages.yml` の依存Actionを更新しました。`actions/checkout` をv6からv7へ、`actions/upload-pages-artifact` をv4からv5へ上げています。`configure-pages`（v6）と `deploy-pages`（v5）は現行の最新メジャーのままです。配備対象と実行条件は変えていません。
 
 ## Pilot版（iKanbanPilot.html）
 
