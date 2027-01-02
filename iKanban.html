@@ -938,24 +938,12 @@ SOFTWARE.
      プライベートモードや容量超過では localStorage が例外を投げる。
      各所で try/catch を書くと扱いがばらつくため、ここに集約する。
      - 読込は失敗しても null を返す（呼び出し側は「未保存」と同じ扱いでよい）
-     - 書込は成否を真偽値で返す（呼び出し側が利用者へ知らせられるようにする）
+     - 書込・削除は成否を真偽値で返す（呼び出し側が利用者へ知らせられるようにする）
      ============================================================ */
   var Storage = (function () {
     function readText(key) {
       try {
         return window.localStorage.getItem(key);
-      } catch (e) {
-        return null;
-      }
-    }
-
-    function readJSON(key) {
-      var raw = readText(key);
-      if (!raw) {
-        return null;
-      }
-      try {
-        return JSON.parse(raw);
       } catch (e) {
         return null;
       }
@@ -974,14 +962,15 @@ SOFTWARE.
     function remove(key) {
       try {
         window.localStorage.removeItem(key);
+        return true;
       } catch (e) {
-        // 削除できなくても実害は小さいため、そのまま続行する
+        console.warn("iKanban: 削除に失敗しました（" + key + "）", e);
+        return false;
       }
     }
 
     return {
       readText: readText,
-      readJSON: readJSON,
       writeText: writeText,
       remove: remove
     };
@@ -1001,7 +990,9 @@ SOFTWARE.
   var SaveGuard = (function () {
     var REASONS = {
       conflict: "別のタブなどで保存内容が変更されたため、このタブの保存を停止しました。",
-      unreadable: "ブラウザの保存領域を読み取れないため、このタブの保存を停止しました。"
+      unreadable: "ブラウザの保存領域を読み取れないため、このタブの保存を停止しました。",
+      partial: "保存に失敗し、保存済みのデータの一部を元へ戻せなかったため、このタブの保存を停止しました。" +
+        "保存済みのデータは、この画面の内容と一致していません。"
     };
     var GUIDE =
       "これ以降のカードや列名の変更は保存されません。このタブの内容を残すには、" +
@@ -1023,16 +1014,24 @@ SOFTWARE.
       return stopped;
     }
 
-    // 照合対象のキーを読み込む。読み取れないときは「未保存」と区別し、
-    // 既存データを初期データで上書きしないよう保存を停止する。
-    function load(key) {
+    // 現在の値を読む。読み取れないときは「未保存」と区別し、既存データを
+    // 上書きしないよう保存を停止する（呼び出し側は isStopped で判別する）。
+    function read(key) {
       try {
-        synced[key] = window.localStorage.getItem(key);
-        return synced[key];
+        return window.localStorage.getItem(key);
       } catch (e) {
         stop("unreadable");
         return null;
       }
+    }
+
+    // 照合対象のキーを読み込む
+    function load(key) {
+      var raw = read(key);
+      if (!stopped) {
+        synced[key] = raw;
+      }
+      return raw;
     }
 
     // 保存してよい状態かを確かめる。食い違いがあればここで停止する。
@@ -1055,48 +1054,61 @@ SOFTWARE.
       }
     }
 
+    // value が null なら削除する
+    function put(key, value) {
+      return value === null ? Storage.remove(key) : Storage.writeText(key, value);
+    }
+
     // 書き込んだキーを元の値へ戻す。自分が書いた値のままのときだけ戻し、
     // その後に他のタブが更新した値には触れない。戻せなかった場合だけ false。
     function revert(item) {
       try {
         if (window.localStorage.getItem(item.key) !== item.value) return true;
-        if (item.previous === null) {
-          window.localStorage.removeItem(item.key);
-        } else {
-          window.localStorage.setItem(item.key, item.previous);
-        }
-        markSynced(item.key, item.previous);
-        return true;
       } catch (e) {
-        console.warn("iKanban: 元の値へ戻せませんでした（" + item.key + "）", e);
         return false;
       }
+      if (!put(item.key, item.previous)) return false;
+      markSynced(item.key, item.previous);
+      return true;
     }
 
-    // { key, value } を順に保存する。1つでも保存できなければ、書き込んだ分を
-    // 逆順に元へ戻す（逆順なら途中の使用量が保存中に一度収まった量になるため、
-    // 容量不足のときにも戻しやすい）。
-    // 戻り値: "ok" / "reverted"（元のまま）/ "partial"（一部を元へ戻せなかった）
+    // { key, value } を順に保存する（value が null なら削除）。1つでも保存できなければ、
+    // 書き込んだ分を逆順に元へ戻す（逆順なら途中の使用量が保存中に一度収まった量に
+    // なるため、容量不足のときにも戻しやすい）。
+    // expected を持つ項目は、現在の値がそれと同じ場合だけ保存する。途中で中止せずに
+    // 済むよう、どれかを書き込む前にも全件を確かめる。
+    // 戻り値:
+    //   "ok"
+    //   "changed"  expected と違っていたため中止した（保存内容は元のまま）
+    //   "reverted" 保存できなかったため中止した（保存内容は元のまま）
+    //   "partial"  中止したが一部を元へ戻せなかった。画面と保存内容が食い違うので停止する
     function writeAll(entries) {
       var written = [];
-      var ok = entries.every(function (entry) {
-        if (!check()) return false;
-        var previous;
-        try {
-          previous = window.localStorage.getItem(entry.key);
-        } catch (e) {
-          stop("unreadable");
-          return false;
-        }
-        if (!Storage.writeText(entry.key, entry.value)) return false;
+      var changed = false;
+
+      function isExpected(entry) {
+        if (entry.expected === undefined) return true;
+        var raw = read(entry.key);
+        if (stopped) return false;
+        changed = raw !== entry.expected;
+        return !changed;
+      }
+
+      var ok = entries.every(isExpected) && entries.every(function (entry) {
+        if (!check() || !isExpected(entry)) return false;
+        var previous = read(entry.key);
+        if (stopped || !put(entry.key, entry.value)) return false;
         markSynced(entry.key, entry.value);
         written.push({ key: entry.key, value: entry.value, previous: previous });
         return true;
       });
       if (ok) return "ok";
 
-      var results = written.reverse().map(revert);
-      return results.indexOf(false) === -1 ? "reverted" : "partial";
+      if (written.reverse().map(revert).indexOf(false) !== -1) {
+        stop("partial");
+        return "partial";
+      }
+      return changed ? "changed" : "reverted";
     }
 
     function write(entry) {
@@ -1118,6 +1130,7 @@ SOFTWARE.
 
     return {
       load: load,
+      read: read,
       check: check,
       isStopped: isStopped,
       write: write,
@@ -2211,15 +2224,20 @@ SOFTWARE.
       return true;
     }
 
-    // 取り消し可能な「直前の復元前状態」を読み込む。存在しない、または
+    // 退避データの保存値を「直前の復元前状態」として解釈する。存在しない、または
     // 壊れている場合はnullを返す（取り消し不可として扱う）。
-    function loadBeforeRestoreSnapshot() {
-      var parsed = Storage.readJSON(BEFORE_RESTORE_KEY);
+    function parseSnapshot(raw) {
+      var parsed = null;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (e) {
+        parsed = null;
+      }
       return isValidImportData(parsed) ? parsed : null;
     }
 
     function updateUndoButtonState() {
-      var available = loadBeforeRestoreSnapshot() !== null;
+      var available = parseSnapshot(Storage.readText(BEFORE_RESTORE_KEY)) !== null;
       undoBtnEl.disabled = !available;
       undoBtnEl.title = available ? "直前のバックアップ復元を取り消して、復元前の内容へ戻します" : "取り消せる復元はありません";
     }
@@ -2228,8 +2246,13 @@ SOFTWARE.
     // 状態と画面へ反映する。途中で失敗したまま画面を切り替えると、一部だけが
     // 反映された表示と再読み込み後の内容が食い違うため、保存内容を元へ戻して
     // 呼び出し側に結果（SaveGuard.writeAll の戻り値）を返す。
-    // beforeRestore を渡すと、取り消し用の退避データとして最初に保存する。
-    function applyData(data, beforeRestore) {
+    //
+    // 退避データは、操作を始めたときの値（snapshotRaw）から変わっていない場合だけ
+    // 書き換える。ボードと列名が同じまま他のタブが復元・取り消しをすると退避データ
+    // だけが変わるため、ボードの照合とは別に確かめる。
+    // - 復元: beforeRestore（復元前の状態）を最初に保存する
+    // - 取り消し: beforeRestore は null。使った退避データを最後に削除する
+    function applyData(data, beforeRestore, snapshotRaw) {
       var nextLabels = ColumnLabels.sanitize(data.columnLabels);
       var entries = [
         BoardStore.toEntry(data.board),
@@ -2237,7 +2260,9 @@ SOFTWARE.
         ThemeManager.toEntry(data.theme)
       ];
       if (beforeRestore) {
-        entries.unshift({ key: BEFORE_RESTORE_KEY, value: JSON.stringify(beforeRestore) });
+        entries.unshift({ key: BEFORE_RESTORE_KEY, value: JSON.stringify(beforeRestore), expected: snapshotRaw });
+      } else {
+        entries.push({ key: BEFORE_RESTORE_KEY, value: null, expected: snapshotRaw });
       }
 
       var result = SaveGuard.writeAll(entries);
@@ -2259,26 +2284,30 @@ SOFTWARE.
     }
 
     function alertNotApplied(actionName, result) {
-      var reason = SaveGuard.isStopped()
-        ? "保存内容が別のタブなどで変更されたか、読み取れなくなったため、"
-        : "必要なデータを保存できなかったため、";
-      var outcome = result === "partial"
-        ? "画面の内容は変更していませんが、保存済みのデータの一部を元へ戻せませんでした。\n" +
-          "「バックアップ出力」で現在の内容をファイルに書き出してください。"
-        : "現在のKanbanの内容は変更していません。\n" +
-          (SaveGuard.isStopped()
-            ? "画面上部の警告をご確認ください。"
-            : "ブラウザの保存容量などをご確認のうえ、もう一度お試しください。");
+      var reason = "必要なデータを保存できなかったため、";
+      var outcome = "現在のKanbanの内容は変更していません。\n" +
+        "ブラウザの保存容量などをご確認のうえ、もう一度お試しください。";
+
+      if (result === "partial") {
+        outcome = "画面の内容は変更していませんが、保存済みのデータの一部を元へ戻せませんでした。\n" +
+          "画面上部の警告をご確認ください。";
+      } else if (SaveGuard.isStopped()) {
+        reason = "保存内容が別のタブなどで変更されたか、読み取れなくなったため、";
+        outcome = "現在のKanbanの内容は変更していません。\n画面上部の警告をご確認ください。";
+      } else if (result === "changed") {
+        reason = "取り消し用の退避データが別のタブなどで変更されたため、";
+        outcome = "現在のKanbanの内容は変更していません。\n必要であれば、もう一度操作してください。";
+      }
       window.alert(reason + actionName + "を中止しました。\n" + outcome);
     }
 
-    function restore(data) {
+    function restore(data, snapshotRaw) {
       if (refuseIfStopped("復元")) return;
 
       var beforeRestore = buildExportData();
       beforeRestore.theme = ThemeManager.getLatest();
 
-      var result = applyData(data, beforeRestore);
+      var result = applyData(data, beforeRestore, snapshotRaw);
       if (result === "ok") {
         window.alert("復元が完了しました。");
       } else {
@@ -2288,7 +2317,7 @@ SOFTWARE.
       updateUndoButtonState();
     }
 
-    function restoreFromFile(file) {
+    function restoreFromFile(file, snapshotRaw) {
       var reader = new FileReader();
 
       reader.onload = function () {
@@ -2312,7 +2341,7 @@ SOFTWARE.
           "元に戻せるよう、現在の内容は復元前にこのブラウザ内へ退避されます（直前1回分のみ）。\n" +
           "よろしいですか？",
           function () {
-            restore(parsed);
+            restore(parsed, snapshotRaw);
           }
         );
       };
@@ -2325,8 +2354,9 @@ SOFTWARE.
     }
 
     function undoLastRestore() {
+      var snapshotRaw = SaveGuard.read(BEFORE_RESTORE_KEY);
       if (refuseIfStopped("取り消し")) return;
-      var snapshot = loadBeforeRestoreSnapshot();
+      var snapshot = parseSnapshot(snapshotRaw);
       if (!snapshot) {
         window.alert("取り消せる復元はありません。");
         updateUndoButtonState();
@@ -2339,10 +2369,9 @@ SOFTWARE.
         function () {
           if (refuseIfStopped("取り消し")) return; // 確認している間に変わった場合
 
-          var result = applyData(snapshot);
+          // 取り消しは直前1回分のみを対象とするため、使った退避データは消費する
+          var result = applyData(snapshot, null, snapshotRaw);
           if (result === "ok") {
-            // 取り消しは直前1回分のみを対象とするため、使った退避データは消費する
-            Storage.remove(BEFORE_RESTORE_KEY);
             window.alert("取り消しが完了しました。");
           } else {
             alertNotApplied("取り消し", result);
@@ -2353,11 +2382,14 @@ SOFTWARE.
     }
 
     function init(exportBtn, restoreBtn, fileInput, undoBtn) {
+      var snapshotRaw = null; // 復元の操作を始めたときの退避データ
+
       undoBtnEl = undoBtn;
 
       exportBtn.addEventListener("click", download);
 
       restoreBtn.addEventListener("click", function () {
+        snapshotRaw = SaveGuard.read(BEFORE_RESTORE_KEY);
         if (refuseIfStopped("復元")) return;
         fileInput.click();
       });
@@ -2366,7 +2398,7 @@ SOFTWARE.
         var file = fileInput.files && fileInput.files[0];
         fileInput.value = ""; // 同じファイルを選び直しても change が発火するようにする
         if (!file) return;
-        restoreFromFile(file);
+        restoreFromFile(file, snapshotRaw);
       });
 
       undoBtn.addEventListener("click", undoLastRestore);
