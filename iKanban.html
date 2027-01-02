@@ -419,6 +419,19 @@ SOFTWARE.
     pointer-events: none;
   }
 
+  /* ---------- 保存停止の警告 ----------
+     ヘッダーの直下に場所を取って表示する（重ねないので、バックアップ出力などの操作を覆わない） */
+  .save-stopped {
+    margin: 0;
+    padding: var(--sp-2) var(--sp-4);
+    font-size: 13px;
+    background: var(--surface);
+    color: var(--text);
+    border-left: 4px solid var(--danger);
+    border-bottom: 1px solid var(--danger);
+    flex-shrink: 0;
+  }
+
   /* ---------- 進捗表示 ----------
      全カードに対する「完了」列（内部区分 done）のカード枚数を、輪と分数で示す細い帯。
      数えているのは枚数だけで、作業量・品質・期限の達成度や保存の成否は表さない。
@@ -845,6 +858,8 @@ SOFTWARE.
   </div>
 </header>
 
+<p class="save-stopped" id="save-stopped" role="alert" hidden></p>
+
 <section class="progress" id="progress" aria-label="カード枚数の進み具合">
   <svg class="progress-ring" viewBox="0 0 36 36" aria-hidden="true" focusable="false">
     <circle class="ring-bubble" cx="18" cy="18" r="12"></circle>
@@ -956,10 +971,6 @@ SOFTWARE.
       }
     }
 
-    function writeJSON(key, value) {
-      return writeText(key, JSON.stringify(value));
-    }
-
     function remove(key) {
       try {
         window.localStorage.removeItem(key);
@@ -972,10 +983,158 @@ SOFTWARE.
       readText: readText,
       readJSON: readJSON,
       writeText: writeText,
-      writeJSON: writeJSON,
       remove: remove
     };
   })();
+
+  /* ============================================================
+     保存前の照合（複数タブでの古い内容による上書きを防ぐ）
+
+     ボードと列の表示名について、このタブが最後に正常に読み書きした値を覚えておき、
+     保存の直前に現在の localStorage の値と比べる。違っていれば他のタブなどが
+     保存した内容なので、上書きせずに保存を停止する。停止は再読み込みまで続く。
+     テーマは独立した設定なので照合の対象にしない。
+
+     これは排他ではない。ほぼ同時の保存は両方とも照合を通ることがあり、その場合は
+     storage イベントによって、上書きされた側のタブに警告を出す。
+     ============================================================ */
+  var SaveGuard = (function () {
+    var REASONS = {
+      conflict: "別のタブなどで保存内容が変更されたため、このタブの保存を停止しました。",
+      unreadable: "ブラウザの保存領域を読み取れないため、このタブの保存を停止しました。"
+    };
+    var GUIDE =
+      "これ以降のカードや列名の変更は保存されません。このタブの内容を残すには、" +
+      "「バックアップ出力」でファイルに書き出してから（入力途中のフォームは先に追加・保存してください）、" +
+      "ページを再読み込みしてください。書き出した内容は、必要に応じて「バックアップ復元」で戻せます" +
+      "（統合ではなく、全体の置き換えです）。";
+
+    var synced = {}; // 照合対象のキー → 最後に読み書きした値（未作成は null）
+    var stopped = false;
+
+    function stop(reason) {
+      stopped = true;
+      var el = document.getElementById("save-stopped");
+      el.textContent = REASONS[reason] + GUIDE;
+      el.hidden = false;
+    }
+
+    function isStopped() {
+      return stopped;
+    }
+
+    // 照合対象のキーを読み込む。読み取れないときは「未保存」と区別し、
+    // 既存データを初期データで上書きしないよう保存を停止する。
+    function load(key) {
+      try {
+        synced[key] = window.localStorage.getItem(key);
+        return synced[key];
+      } catch (e) {
+        stop("unreadable");
+        return null;
+      }
+    }
+
+    // 保存してよい状態かを確かめる。食い違いがあればここで停止する。
+    function check() {
+      if (stopped) return false;
+      try {
+        var same = Object.keys(synced).every(function (key) {
+          return window.localStorage.getItem(key) === synced[key];
+        });
+        if (!same) stop("conflict");
+      } catch (e) {
+        stop("unreadable");
+      }
+      return !stopped;
+    }
+
+    function markSynced(key, value) {
+      if (Object.prototype.hasOwnProperty.call(synced, key)) {
+        synced[key] = value;
+      }
+    }
+
+    // 書き込んだキーを元の値へ戻す。自分が書いた値のままのときだけ戻し、
+    // その後に他のタブが更新した値には触れない。戻せなかった場合だけ false。
+    function revert(item) {
+      try {
+        if (window.localStorage.getItem(item.key) !== item.value) return true;
+        if (item.previous === null) {
+          window.localStorage.removeItem(item.key);
+        } else {
+          window.localStorage.setItem(item.key, item.previous);
+        }
+        markSynced(item.key, item.previous);
+        return true;
+      } catch (e) {
+        console.warn("iKanban: 元の値へ戻せませんでした（" + item.key + "）", e);
+        return false;
+      }
+    }
+
+    // { key, value } を順に保存する。1つでも保存できなければ、書き込んだ分を
+    // 逆順に元へ戻す（逆順なら途中の使用量が保存中に一度収まった量になるため、
+    // 容量不足のときにも戻しやすい）。
+    // 戻り値: "ok" / "reverted"（元のまま）/ "partial"（一部を元へ戻せなかった）
+    function writeAll(entries) {
+      var written = [];
+      var ok = entries.every(function (entry) {
+        if (!check()) return false;
+        var previous;
+        try {
+          previous = window.localStorage.getItem(entry.key);
+        } catch (e) {
+          stop("unreadable");
+          return false;
+        }
+        if (!Storage.writeText(entry.key, entry.value)) return false;
+        markSynced(entry.key, entry.value);
+        written.push({ key: entry.key, value: entry.value, previous: previous });
+        return true;
+      });
+      if (ok) return "ok";
+
+      var results = written.reverse().map(revert);
+      return results.indexOf(false) === -1 ? "reverted" : "partial";
+    }
+
+    function write(entry) {
+      return writeAll([entry]) === "ok";
+    }
+
+    // 他のタブの変更は storage イベントで知る。イベントが届かない間に変わった場合に
+    // 備え、前面に戻ったときにも確かめる。key が null なのは全消去のとき。
+    function watch() {
+      window.addEventListener("storage", function (event) {
+        if (event.key === null || Object.prototype.hasOwnProperty.call(synced, event.key)) check();
+      });
+      window.addEventListener("focus", check);
+      window.addEventListener("pageshow", check);
+      document.addEventListener("visibilitychange", function () {
+        if (document.visibilityState === "visible") check();
+      });
+    }
+
+    return {
+      load: load,
+      check: check,
+      isStopped: isStopped,
+      write: write,
+      writeAll: writeAll,
+      watch: watch
+    };
+  })();
+
+  // 確認ダイアログで「OK」が選ばれたら onOk を呼ぶ。
+  // ダイアログを開いている間に他のタブが保存した値は、閉じた直後にはまだ
+  // localStorage の読み取りに反映されないことがある。そのまま保存前の照合を行うと
+  // 見落とすため、少し待って反映させてから続ける。
+  function confirmThen(message, onOk) {
+    if (window.confirm(message)) {
+      setTimeout(onOk, 50);
+    }
+  }
 
   /* ============================================================
      ID生成
@@ -1048,8 +1207,9 @@ SOFTWARE.
     }
 
     function load() {
-      var raw = Storage.readText(STORAGE_KEY);
+      var raw = SaveGuard.load(STORAGE_KEY);
       if (!raw) {
+        // 読み取れなかった場合は SaveGuard が停止しているため、save は何も書かない
         var initial = buildInitialBoard();
         save(initial);
         return initial;
@@ -1076,11 +1236,15 @@ SOFTWARE.
       return recovered;
     }
 
-    function save(board) {
-      return Storage.writeJSON(STORAGE_KEY, board);
+    function toEntry(board) {
+      return { key: STORAGE_KEY, value: JSON.stringify(board) };
     }
 
-    return { load: load, save: save, isValidBoard: isValidBoard };
+    function save(board) {
+      return SaveGuard.write(toEntry(board));
+    }
+
+    return { load: load, save: save, toEntry: toEntry, isValidBoard: isValidBoard };
   })();
 
   /* ============================================================
@@ -1091,6 +1255,7 @@ SOFTWARE.
     var DEFAULT_THEME = "light";
     var ALLOWED_THEMES = ["light", "dark", "blue"];
     var selectEl = null;
+    var syncedRaw = null; // このタブが最後に読み書きした保存値
 
     function isValidTheme(theme) {
       return ALLOWED_THEMES.indexOf(theme) !== -1;
@@ -1116,12 +1281,29 @@ SOFTWARE.
     }
 
     // 保存のみを行う。失敗してもその場の表示（apply）には影響させない。
+    // テーマだけの変更は、ボードの保存が停止していても保存する。
     function save(theme) {
-      return Storage.writeText(STORAGE_KEY, theme);
+      if (!Storage.writeText(STORAGE_KEY, theme)) {
+        return false;
+      }
+      syncedRaw = theme;
+      return true;
     }
 
     function load() {
-      return sanitizeTheme(Storage.readText(STORAGE_KEY));
+      syncedRaw = Storage.readText(STORAGE_KEY);
+      return sanitizeTheme(syncedRaw);
+    }
+
+    // 復元前の退避に使うテーマ。他のタブが後から変更していればその値を返し、
+    // 取り消したときに古いテーマへ巻き戻らないようにする。
+    function getLatest() {
+      var raw = Storage.readText(STORAGE_KEY);
+      return raw !== syncedRaw && isValidTheme(raw) ? raw : getCurrent();
+    }
+
+    function toEntry(theme) {
+      return { key: STORAGE_KEY, value: theme };
     }
 
     function init(el) {
@@ -1133,16 +1315,15 @@ SOFTWARE.
       selectEl.addEventListener("change", function () {
         var next = sanitizeTheme(selectEl.value);
         apply(next);
-        if (!save(next)) {
-          notifySaveFailure();
-        }
+        reportSave("theme", save(next));
       });
     }
 
     // バックアップ復元・取り消しでは、3種類の保存がすべて成功してから
-    // 画面を切り替える。そのため保存と表示反映を別々に呼べるようにする。
+    // 画面を切り替える。そのため保存済みのテーマを後から表示へ反映できるようにする。
     function setCurrent(theme) {
       var next = sanitizeTheme(theme);
+      syncedRaw = next;
       apply(next);
       if (selectEl) {
         selectEl.value = next;
@@ -1152,9 +1333,10 @@ SOFTWARE.
     return {
       init: init,
       isValidTheme: isValidTheme,
-      save: save,
+      toEntry: toEntry,
       setCurrent: setCurrent,
-      getCurrent: getCurrent
+      getCurrent: getCurrent,
+      getLatest: getLatest
     };
   })();
 
@@ -1188,14 +1370,24 @@ SOFTWARE.
 
     // 未保存（null）でも sanitize が全列を既定値で埋めるため、分岐は不要。
     function load() {
-      return sanitize(Storage.readJSON(STORAGE_KEY));
+      var parsed = null;
+      try {
+        parsed = JSON.parse(SaveGuard.load(STORAGE_KEY));
+      } catch (e) {
+        parsed = null;
+      }
+      return sanitize(parsed);
+    }
+
+    function toEntry(labels) {
+      return { key: STORAGE_KEY, value: JSON.stringify(labels) };
     }
 
     function save(labels) {
-      return Storage.writeJSON(STORAGE_KEY, labels);
+      return SaveGuard.write(toEntry(labels));
     }
 
-    return { load: load, save: save, sanitize: sanitize, isValidLabels: isValidLabels };
+    return { load: load, save: save, toEntry: toEntry, sanitize: sanitize, isValidLabels: isValidLabels };
   })();
 
   /* ============================================================
@@ -1205,13 +1397,21 @@ SOFTWARE.
   var columnLabels = null;
 
   // 保存できなかったことに気づかないまま操作を続けると、再読み込みで内容が
-  // 失われてしまう。ただし操作のたびに知らせても邪魔になるだけなので、
-  // ページを開いている間に一度だけ伝える。
-  var saveFailureNotified = false;
+  // 失われてしまう。ただし操作のたびに知らせても邪魔になるだけなので、失敗が
+  // 続く間は一度だけ伝える。保存できるようになった後の再発は、改めて伝える。
+  var failedSaves = {}; // 直近の保存に失敗したままの種類（board / labels / theme）
 
-  function notifySaveFailure() {
-    if (saveFailureNotified) return;
-    saveFailureNotified = true;
+  function reportSave(kind, saved) {
+    if (saved) {
+      delete failedSaves[kind];
+      return;
+    }
+    // 照合による停止は、画面上部の警告で知らせ続けている
+    if (kind !== "theme" && SaveGuard.isStopped()) return;
+
+    var alreadyNotified = Object.keys(failedSaves).length > 0;
+    failedSaves[kind] = true;
+    if (alreadyNotified) return;
     window.alert(
       "変更をこのブラウザに保存できませんでした。\n" +
       "操作はこのまま続けられますが、ページを再読み込みすると変更が失われる可能性があります。\n" +
@@ -1219,10 +1419,20 @@ SOFTWARE.
     );
   }
 
+  // 保存を停止している間も、変更は画面に残す（バックアップ出力で退避できるように）
   function persist() {
-    if (!BoardStore.save(state)) {
-      notifySaveFailure();
-    }
+    reportSave("board", BoardStore.save(state));
+  }
+
+  // リセット・復元・取り消しは画面の内容を丸ごと置き換えるため、保存を停止している
+  // ときは実行しない（まだ書き出していない画面上の内容を失わないように）。
+  function refuseIfStopped(actionName) {
+    if (SaveGuard.check()) return false;
+    window.alert(
+      actionName + "を中止しました。画面の内容は変更していません。\n" +
+      "画面上部の警告をご確認ください。"
+    );
+    return true;
   }
 
   // カードが現在どの列にあるかを返す（見つからない場合は null）
@@ -1413,9 +1623,9 @@ SOFTWARE.
 
       var deleteBtn = buildIconButton("card-delete", "close", "このカードを削除: " + card.title);
       deleteBtn.addEventListener("click", function () {
-        if (window.confirm("このカードを削除しますか？\n「" + card.title + "」")) {
+        confirmThen("このカードを削除しますか？\n「" + card.title + "」", function () {
           CardActions.deleteCard(id);
-        }
+        });
       });
       el.appendChild(deleteBtn);
     }
@@ -1664,9 +1874,7 @@ SOFTWARE.
           return;
         }
         columnLabels[status] = input.value;
-        if (!ColumnLabels.save(columnLabels)) {
-          notifySaveFailure();
-        }
+        reportSave("labels", ColumnLabels.save(columnLabels));
         showDisplay(status, true);
         Progress.update(); // 進捗表示は「完了」列の表示名を使う
       });
@@ -1909,14 +2117,17 @@ SOFTWARE.
      ============================================================ */
   function initResetButton(buttonEl) {
     buttonEl.addEventListener("click", function () {
-      var confirmed = window.confirm(
+      if (refuseIfStopped("リセット")) return;
+      confirmThen(
         "Kanbanの内容を初期状態に戻します。追加・編集・削除・並び替えの内容は失われます。\n" +
-        "列の表示名とテーマは変更されません。よろしいですか？"
+        "列の表示名とテーマは変更されません。よろしいですか？",
+        function () {
+          if (refuseIfStopped("リセット")) return; // 確認している間に変わった場合
+          state = buildInitialBoard();
+          persist(); // 保存できなかった場合は persist が利用者へ知らせる
+          Renderer.renderAll();
+        }
       );
-      if (!confirmed) return;
-      state = buildInitialBoard();
-      persist(); // 保存できなかった場合は persist が利用者へ知らせる
-      Renderer.renderAll();
     });
   }
 
@@ -2015,21 +2226,26 @@ SOFTWARE.
 
     // ボード・列表示名・テーマの3つは、すべて保存できた場合にだけメモリ上の
     // 状態と画面へ反映する。途中で失敗したまま画面を切り替えると、一部だけが
-    // 反映された表示と再読み込み後の内容が食い違うため、previousData を
-    // 書き戻して呼び出し側に失敗を返す。
-    function applyData(data, previousData) {
+    // 反映された表示と再読み込み後の内容が食い違うため、保存内容を元へ戻して
+    // 呼び出し側に結果（SaveGuard.writeAll の戻り値）を返す。
+    // beforeRestore を渡すと、取り消し用の退避データとして最初に保存する。
+    function applyData(data, beforeRestore) {
       var nextLabels = ColumnLabels.sanitize(data.columnLabels);
-      var boardSaved = BoardStore.save(data.board);
-      var labelsSaved = ColumnLabels.save(nextLabels);
-      var themeSaved = ThemeManager.save(data.theme);
-
-      if (!(boardSaved && labelsSaved && themeSaved)) {
-        BoardStore.save(previousData.board);
-        ColumnLabels.save(previousData.columnLabels);
-        ThemeManager.save(previousData.theme);
-        return false;
+      var entries = [
+        BoardStore.toEntry(data.board),
+        ColumnLabels.toEntry(nextLabels),
+        ThemeManager.toEntry(data.theme)
+      ];
+      if (beforeRestore) {
+        entries.unshift({ key: BEFORE_RESTORE_KEY, value: JSON.stringify(beforeRestore) });
       }
 
+      var result = SaveGuard.writeAll(entries);
+      if (result !== "ok") {
+        return result;
+      }
+
+      failedSaves = {};
       state = { cards: data.board.cards, columns: data.board.columns };
       columnLabels = nextLabels;
       ThemeManager.setCurrent(data.theme);
@@ -2039,30 +2255,34 @@ SOFTWARE.
       ColumnLabelEditor.renderAll();
       Progress.update(); // 列の表示名も入れ替わるため、描画後にもう一度合わせる
 
-      return true;
+      return result;
+    }
+
+    function alertNotApplied(actionName, result) {
+      var reason = SaveGuard.isStopped()
+        ? "保存内容が別のタブなどで変更されたか、読み取れなくなったため、"
+        : "必要なデータを保存できなかったため、";
+      var outcome = result === "partial"
+        ? "画面の内容は変更していませんが、保存済みのデータの一部を元へ戻せませんでした。\n" +
+          "「バックアップ出力」で現在の内容をファイルに書き出してください。"
+        : "現在のKanbanの内容は変更していません。\n" +
+          (SaveGuard.isStopped()
+            ? "画面上部の警告をご確認ください。"
+            : "ブラウザの保存容量などをご確認のうえ、もう一度お試しください。");
+      window.alert(reason + actionName + "を中止しました。\n" + outcome);
     }
 
     function restore(data) {
+      if (refuseIfStopped("復元")) return;
+
       var beforeRestore = buildExportData();
+      beforeRestore.theme = ThemeManager.getLatest();
 
-      if (!Storage.writeJSON(BEFORE_RESTORE_KEY, beforeRestore)) {
-        window.alert(
-          "復元前バックアップの退避に失敗したため、復元を中止しました。\n" +
-          "現在のKanbanの内容は変更していません。"
-        );
-        return;
-      }
-
-      if (applyData(data, beforeRestore)) {
+      var result = applyData(data, beforeRestore);
+      if (result === "ok") {
         window.alert("復元が完了しました。");
       } else {
-        // 復元しなかったことになるので、取り消し用の退避データも消しておく
-        // （残すと「取り消せる復元」が無いのにボタンが有効になってしまう）。
-        Storage.remove(BEFORE_RESTORE_KEY);
-        window.alert(
-          "復元内容を保存できなかったため、復元を中止して元の内容へ戻しました。\n" +
-          "ブラウザの保存容量などをご確認のうえ、もう一度お試しください。"
-        );
+        alertNotApplied("復元", result);
       }
 
       updateUndoButtonState();
@@ -2087,16 +2307,14 @@ SOFTWARE.
           return;
         }
 
-        var confirmed = window.confirm(
+        confirmThen(
           "現在のKanbanの内容を、選択したファイルの内容で置き換えます。\n" +
           "元に戻せるよう、現在の内容は復元前にこのブラウザ内へ退避されます（直前1回分のみ）。\n" +
-          "よろしいですか？"
+          "よろしいですか？",
+          function () {
+            restore(parsed);
+          }
         );
-        if (!confirmed) {
-          return;
-        }
-
-        restore(parsed);
       };
 
       reader.onerror = function () {
@@ -2107,6 +2325,7 @@ SOFTWARE.
     }
 
     function undoLastRestore() {
+      if (refuseIfStopped("取り消し")) return;
       var snapshot = loadBeforeRestoreSnapshot();
       if (!snapshot) {
         window.alert("取り消せる復元はありません。");
@@ -2114,26 +2333,23 @@ SOFTWARE.
         return;
       }
 
-      var confirmed = window.confirm(
+      confirmThen(
         "直前の「バックアップ復元」を取り消し、復元前の内容へ戻します。\n" +
-        "取り消せるのはこの1回分のみです。よろしいですか？"
-      );
-      if (!confirmed) {
-        return;
-      }
+        "取り消せるのはこの1回分のみです。よろしいですか？",
+        function () {
+          if (refuseIfStopped("取り消し")) return; // 確認している間に変わった場合
 
-      var beforeUndo = buildExportData();
-      if (applyData(snapshot, beforeUndo)) {
-        // 取り消しは直前1回分のみを対象とするため、使った退避データは消費する
-        Storage.remove(BEFORE_RESTORE_KEY);
-        window.alert("取り消しが完了しました。");
-      } else {
-        window.alert(
-          "取り消し後の内容を保存できなかったため、取り消しを中止しました。\n" +
-          "現在のKanbanの内容は変更していません。ブラウザの保存容量などをご確認ください。"
-        );
-      }
-      updateUndoButtonState();
+          var result = applyData(snapshot);
+          if (result === "ok") {
+            // 取り消しは直前1回分のみを対象とするため、使った退避データは消費する
+            Storage.remove(BEFORE_RESTORE_KEY);
+            window.alert("取り消しが完了しました。");
+          } else {
+            alertNotApplied("取り消し", result);
+          }
+          updateUndoButtonState();
+        }
+      );
     }
 
     function init(exportBtn, restoreBtn, fileInput, undoBtn) {
@@ -2142,6 +2358,7 @@ SOFTWARE.
       exportBtn.addEventListener("click", download);
 
       restoreBtn.addEventListener("click", function () {
+        if (refuseIfStopped("復元")) return;
         fileInput.click();
       });
 
@@ -2167,6 +2384,7 @@ SOFTWARE.
     ThemeManager.init(document.getElementById("theme-select"));
     state = BoardStore.load();
     columnLabels = ColumnLabels.load();
+    SaveGuard.watch();
     ColumnLabelEditor.renderAll();
     Renderer.renderAll();
     STATUSES.forEach(Renderer.renderAddCardArea);
